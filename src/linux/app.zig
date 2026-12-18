@@ -164,6 +164,7 @@ pub const App = struct {
         self.services.deinit(self.gpa);
         self.events.deinit(self.gpa);
         if (self.client_js) |js| self.gpa.free(js);
+        @import("page_download.zig").sweepOrphans();
         if (self.web_session) |s| gtk.api.g_object_unref(s);
         if (self.web_context) |c| gtk.api.g_object_unref(c);
         self.gpa.destroy(self);
@@ -431,5 +432,16 @@ pub const App = struct {
         };
         menu_mod.Menu.activate(it);
         return true;
+    }
+
+    pub const GlobalShortcut = @import("../global_shortcuts_stub.zig").Registration;
+    pub const GlobalShortcutCallback = @import("../global_shortcuts_stub.zig").Callback;
+
+    pub fn registerGlobalShortcut(_: *App, shortcut: ui.Shortcut, callback: GlobalShortcutCallback) !GlobalShortcut {
+        return @import("../global_shortcuts_stub.zig").registerUnsupported(shortcut, callback);
+    }
+
+    pub fn unregisterGlobalShortcut(_: *App, registration: GlobalShortcut) !void {
+        return @import("../global_shortcuts_stub.zig").unregisterUnsupported(registration);
     }
 };

@@ -20,11 +20,15 @@ pub const PageDropPhase = window_types.PageDropPhase;
 pub const PageDropOffer = window_types.PageDropOffer;
 pub const PageDropEvent = window_types.PageDropEvent;
 pub const PageFileDrop = window_types.PageFileDrop;
+pub const PageFileDrag = window_types.PageFileDrag;
 pub const PageDownloadRequest = window_types.PageDownloadRequest;
 pub const PageDownloadStatus = window_types.PageDownloadStatus;
 pub const PageDownloadResult = window_types.PageDownloadResult;
 pub const PageDownloadDestination = window_types.PageDownloadDestination;
 pub const PageDownload = window_types.PageDownload;
+pub const PageNavigationDecision = window_types.PageNavigationDecision;
+pub const PageNavigationRequest = window_types.PageNavigationRequest;
+pub const PageNavigationPolicy = window_types.PageNavigationPolicy;
 pub const Content = window_types.Content;
 pub const TitleBar = window_types.TitleBar;
 pub const Callback = window_types.Callback(Window);
@@ -34,6 +38,9 @@ pub const NativeView = window_types.NativeView;
 pub const Frame = struct { x: f64, y: f64, width: f64, height: f64 };
 
 pub const Window = struct {
+    pub const Timer = @import("window_timer.zig").Timer;
+    pub const after = @import("window_timer.zig").after;
+
     app: *App,
     surface: ?*Surface = null,
     view: ui.View,
@@ -51,6 +58,7 @@ pub const Window = struct {
     /// The screen's top window, which draws.
     shown: bool = false,
     closed: bool = false,
+    scoped_document: ?*@import("document_read.zig").Request = null,
     title: [256:0]u8 = @splat(0),
 
     pub fn create(app: *App, options: Options) !*Window {
@@ -83,6 +91,12 @@ pub const Window = struct {
     pub fn close(self: *Window) void {
         if (self.closed) return;
         self.closed = true;
+        if (self.scoped_document) |request| {
+            self.scoped_document = null;
+            request.closeOwner();
+        }
+        @import("window_timer.zig").close(self);
+        const share = @import("share_text.zig").ownerClosed(self);
         self.wanted = false;
         const app = self.app;
         app.arrange();
@@ -91,6 +105,7 @@ pub const Window = struct {
         self.surface = null;
         app.removeWindow(self);
         app.gpa.destroy(self);
+        if (share) |completion| completion.call();
     }
 
     /// On screen, over the windows shown before it.
@@ -177,6 +192,14 @@ pub const Window = struct {
 
     /// Points a page's window at `url`. Pages are not supported on Android yet.
     pub fn loadPageRequest(_: *Window, _: PageRequest) page_request.Error!void {
+        return error.PagesUnsupported;
+    }
+
+    pub fn pageFileDragGesture(_: *const Window) ?window_types.PageFileDrag.Gesture {
+        return null;
+    }
+
+    pub fn startPageFileDrag(_: *Window, _: window_types.PageFileDrag) !void {
         return error.PagesUnsupported;
     }
 

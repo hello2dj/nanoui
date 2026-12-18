@@ -22,8 +22,15 @@ const jni = @import("jni.zig");
 const Window = window_mod.Window;
 const Event = @import("event.zig").Event;
 
+const activity_events = @import("../mobile_activity.zig");
+const lifecycle_model = @import("lifecycle_model.zig");
+
 pub const Options = struct {
     name: []const u8 = "nanoui",
+    /// Reports the initial known state and subsequent foreground changes
+    /// on the app thread while run is active. The callback context belongs
+    /// to the app and must remain valid until run ends.
+    on_activity: ?activity_events.Callback = null,
     /// Quit when the last window closes: the activity finishes.
     quit_on_last_window_closed: bool = true,
 };
@@ -34,6 +41,7 @@ pub const App = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     options: Options,
+    lifecycle: lifecycle_model.Model = .{},
     windows: std.ArrayList(*Window) = .empty,
     main_menu: ?*menu_mod.Menu = null,
     flags: dev.Flags = .{},
@@ -152,7 +160,11 @@ pub const App = struct {
         if (self.flags.snapshot) |path| return dev.snapshot(self, path);
         if (self.stopping or self.headless) return;
         self.running = true;
-        defer self.running = false;
+        defer {
+            self.lifecycle.endRun();
+            self.running = false;
+        }
+        self.lifecycle.beginRun(activity.started, self.options.on_activity);
         while (!self.stopping) activity.poll(-1);
     }
 
@@ -397,20 +409,36 @@ pub const App = struct {
             // The window shows once this returns: drawn first.
             .window_redraw => if (self.top) |w| if (w.surface) |s| s.frame(),
             .window_destroyed => self.detachScreen(),
-            .start, .resume_ => self.geometryChanged(),
-            .stop => if (self.top) |w| if (w.surface) |s| s.stopMotion(),
+            .start => {
+                self.lifecycle.handle(.start, self.options.on_activity);
+                self.geometryChanged();
+            },
+            .resume_ => {
+                self.lifecycle.handle(.resume_, self.options.on_activity);
+                self.geometryChanged();
+            },
+            .stop => {
+                if (self.top) |w| if (w.surface) |s| s.stopMotion();
+                self.lifecycle.handle(.stop, self.options.on_activity);
+            },
             .config => {
                 self.readConfig();
                 if (self.debug) std.debug.print("nanoui: configuration: dark {}, scale {d}\n", .{ self.dark, self.scale });
                 self.geometryChanged();
             },
-            .destroy => self.quit(),
-            .focus => |focused_now| {
-                if (focused_now) {
-                    if (self.accessibility.host != null) self.wantFrame();
-                } else self.accessibility.clear();
+            .destroy => {
+                self.lifecycle.handle(.destroy, self.options.on_activity);
+                self.quit();
             },
-            .pause => self.accessibility.clear(),
+            .focus => |focused_now| {
+                // A keyboard a field asked for before the focus comes up
+                // now (`keys.syncText`), and accessibility catches up.
+                if (focused_now) self.wantFrame() else self.accessibility.clear();
+            },
+            .pause => {
+                self.accessibility.clear();
+                self.lifecycle.handle(.pause, self.options.on_activity);
+            },
             .input_created, .input_destroyed => {},
         }
     }
@@ -433,5 +461,16 @@ pub const App = struct {
             .motion => |*m| touch.handle(s, m),
             .key => |k| keys.handle(s, k),
         }
+    }
+
+    pub const GlobalShortcut = @import("../global_shortcuts_stub.zig").Registration;
+    pub const GlobalShortcutCallback = @import("../global_shortcuts_stub.zig").Callback;
+
+    pub fn registerGlobalShortcut(_: *App, shortcut: ui.Shortcut, callback: GlobalShortcutCallback) !GlobalShortcut {
+        return @import("../global_shortcuts_stub.zig").registerUnsupported(shortcut, callback);
+    }
+
+    pub fn unregisterGlobalShortcut(_: *App, registration: GlobalShortcut) !void {
+        return @import("../global_shortcuts_stub.zig").unregisterUnsupported(registration);
     }
 };

@@ -30,6 +30,7 @@ pub const Api = struct {
     webkit_security_manager_register_uri_scheme_as_cors_enabled: *const fn (manager: Obj, scheme: Str) callconv(.c) void,
     webkit_web_view_get_type: *const fn () callconv(.c) usize,
     webkit_web_view_load_uri: *const fn (view: Obj, uri: Str) callconv(.c) void,
+    webkit_web_view_get_uri: *const fn (view: Obj) callconv(.c) OptStr,
     webkit_web_view_get_settings: *const fn (view: Obj) callconv(.c) Obj,
     webkit_web_view_get_user_content_manager: *const fn (view: Obj) callconv(.c) Obj,
     webkit_web_view_evaluate_javascript: *const fn (view: Obj, script: [*]const u8, length: isize, world: OptStr, source_uri: OptStr, cancellable: ?Obj, callback: ?*anyopaque, data: ?*anyopaque) callconv(.c) void,
@@ -111,6 +112,7 @@ pub var api: Api = undefined;
 pub var v6: Api6 = undefined;
 pub var v4x: Api4x = undefined;
 pub var req_api: RequestApi = undefined;
+pub var nav_is_redirect: ?*const fn (action: Obj) callconv(.c) c_int = null;
 pub var has_request_api = false;
 pub var dl_api: DownloadApi = undefined;
 pub var dl6: DownloadSource6 = undefined;
@@ -202,6 +204,7 @@ pub fn load() bool {
         if (!table(Api, lib, &api) or !table(Api6, lib, &v6)) return false;
         six = true;
         has_request_api = optionalTable(RequestApi, lib, &req_api);
+        if (has_request_api) nav_is_redirect = lookupSym(?*const fn (Obj) callconv(.c) c_int, lib, "webkit_navigation_action_is_redirect");
         has_download_api = optionalTable(DownloadApi, lib, &dl_api) and optionalTable(DownloadSource6, lib, &dl6);
     } else {
         const lib = for (names4x) |n| {
@@ -209,10 +212,16 @@ pub fn load() bool {
         } else return false;
         if (!table(Api, lib, &api) or !table(Api4x, lib, &v4x)) return false;
         has_request_api = optionalTable(RequestApi, lib, &req_api);
+        if (has_request_api) nav_is_redirect = lookupSym(?*const fn (Obj) callconv(.c) c_int, lib, "webkit_navigation_action_is_redirect");
         has_download_api = optionalTable(DownloadApi, lib, &dl_api);
     }
     state = .loaded;
     return true;
+}
+
+fn lookupSym(comptime T: type, lib: *anyopaque, name: [*:0]const u8) T {
+    const sym = std.c.dlsym(lib, name) orelse std.c.dlsym(null, name) orelse return null;
+    return @ptrCast(@alignCast(sym));
 }
 
 fn optionalTable(comptime T: type, lib: *anyopaque, out: *T) bool {

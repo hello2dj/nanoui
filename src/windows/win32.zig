@@ -173,6 +173,7 @@ pub extern "user32" fn SetClipboardData(format: u32, mem: ?*anyopaque) callconv(
 pub extern "user32" fn GetClipboardData(format: u32) callconv(.winapi) ?*anyopaque;
 pub extern "gdi32" fn SetDIBitsToDevice(hdc: HDC, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, start: u32, lines: u32, bits: *const anyopaque, info: *const BITMAPINFOHEADER, usage: u32) callconv(.winapi) i32;
 pub extern "kernel32" fn GetModuleHandleW(name: ?[*:0]const u16) callconv(.winapi) ?HINSTANCE;
+pub extern "kernel32" fn GetProcAddress(module: HINSTANCE, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
 pub extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
 pub extern "user32" fn GetWindow(hwnd: HWND, cmd: u32) callconv(.winapi) ?HWND;
 pub extern "kernel32" fn CreateDirectoryW(path: [*:0]const u16, security: ?*anyopaque) callconv(.winapi) BOOL;
@@ -229,6 +230,8 @@ pub const WM_GETOBJECT = 0x003D;
 pub const UiaRootObjectId: i32 = -25;
 pub extern "uiautomationcore" fn UiaReturnRawElementProvider(hwnd: HWND, wp: WPARAM, lp: LPARAM, el: ?*anyopaque) callconv(.winapi) LRESULT;
 pub extern "uiautomationcore" fn UiaHostProviderFromHwnd(hwnd: HWND, out: *?*anyopaque) callconv(.winapi) i32;
+/// UIA's object for an attribute a text range does not support.
+pub extern "uiautomationcore" fn UiaGetReservedNotSupportedValue(out: *?*anyopaque) callconv(.winapi) i32;
 pub extern "ole32" fn CoCreateInstance(clsid: *const Guid, outer: ?*anyopaque, ctx: u32, iid: *const Guid, out: *?*anyopaque) callconv(.winapi) i32;
 pub extern "oleaut32" fn SysAllocString(str: [*:0]const u16) callconv(.winapi) ?*anyopaque;
 pub extern "oleaut32" fn SysFreeString(str: ?*anyopaque) callconv(.winapi) void;
@@ -236,6 +239,9 @@ pub extern "oleaut32" fn SysFreeString(str: ?*anyopaque) callconv(.winapi) void;
 /// set of ranges or of doubles (a rectangle) in.
 pub extern "oleaut32" fn SafeArrayCreateVector(vt: u16, low: i32, count: u32) callconv(.winapi) ?*anyopaque;
 pub extern "oleaut32" fn SafeArrayPutElement(arr: *anyopaque, index: *const i32, value: *const anyopaque) callconv(.winapi) i32;
+pub extern "oleaut32" fn SafeArrayGetLBound(arr: *anyopaque, dim: u32, out: *i32) callconv(.winapi) i32;
+pub extern "oleaut32" fn SafeArrayGetUBound(arr: *anyopaque, dim: u32, out: *i32) callconv(.winapi) i32;
+pub extern "oleaut32" fn SafeArrayGetElement(arr: *anyopaque, index: *const i32, out: *anyopaque) callconv(.winapi) i32;
 pub extern "oleaut32" fn SafeArrayDestroy(arr: ?*anyopaque) callconv(.winapi) i32;
 
 pub const Guid = extern struct { a: u32, b: u16, c: u16, d: [8]u8 };

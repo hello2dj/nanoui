@@ -12,9 +12,14 @@
 //! decoration out, `announce` speaks.
 const std = @import("std");
 const types = @import("types.zig");
+const utf8 = @import("utf8.zig");
 const ctx_mod = @import("context.zig");
 const Context = ctx_mod.Context;
 const Theme = @import("theme.zig").Theme;
+const document_mod = @import("access_document.zig");
+pub const Document = document_mod.Document;
+pub const Paragraph = document_mod.Paragraph;
+pub const document = document_mod.publish;
 
 /// `listbox` holds a picker's results and `option` is one of them. Like a
 /// `list`, a listbox does not swallow what is inside it (`holdsElements`): its
@@ -31,6 +36,9 @@ pub const Item = struct {
     progress_percent: ?u8 = null,
     /// The control accepts a secret, even when it has no keyboard focus.
     password: bool = false,
+    /// Publish inline controls in the same container as a custom text field.
+    /// Describe the text on the field itself. Secure fields retain their entire subtree.
+    expose_controls: bool = false,
     selected: bool = false,
     enabled: bool = true,
     /// Takes AXIncrement / AXDecrement (`Context.adjustable`).
@@ -75,6 +83,8 @@ pub const Access = struct {
     announcement_len: usize = 0,
     /// The screen changed (`screenChanged`): VoiceOver starts again at its top.
     screen_changed: bool = false,
+    /// Documents custom editors published this frame (`document`).
+    documents: []const document_mod.Document = &.{},
 };
 
 /// The zoom text is drawn at: the view's, times Dynamic Type's.
@@ -118,7 +128,7 @@ pub fn textScaleOf(category: []const u8) f32 {
 /// Speaks `message` after this frame (VoiceOver's announcement): a stop
 /// starred, a bus arriving. The last one in a frame wins.
 pub fn announce(c: *Context, message: []const u8) void {
-    const n = @min(message.len, c.access.announcement.len);
+    const n = utf8.floorBoundary(message, c.access.announcement.len);
     @memcpy(c.access.announcement[0..n], message[0..n]);
     c.access.announcement_len = n;
 }
@@ -137,6 +147,7 @@ pub const Describe = struct {
     progress_percent: ?u8 = null,
     /// The control accepts a secret, even when it has no keyboard focus.
     password: bool = false,
+    expose_controls: bool = false,
     hint: []const u8 = "",
     selected: bool = false,
     enabled: bool = true,
@@ -163,6 +174,7 @@ pub fn describe(c: *Context, index: u32, d: Describe) void {
     it.progress_percent = d.progress_percent;
     it.header = d.header;
     it.level = @min(d.level, 6);
+    it.expose_controls = d.expose_controls;
     it.controls = d.controls;
     it.position = d.position;
     it.set_size = d.set_size;
@@ -241,7 +253,7 @@ pub const top_heading_size: f32 = 28;
 pub fn tree(c: *Context, arena: std.mem.Allocator, out: *std.ArrayList(Element)) !void {
     const nodes = c.nodes.items;
     if (nodes.len == 0) return;
-    const Flag = packed struct { claimed: bool = false, hidden: bool = false };
+    const Flag = packed struct { claimed: bool = false, hidden: bool = false, editor_content: bool = false };
     const flags = try arena.alloc(Flag, nodes.len);
     const clips = try arena.alloc(types.Rect, nodes.len);
     // The published container (`holdsElements`) each box is inside, 0 when none.
@@ -283,7 +295,13 @@ pub fn tree(c: *Context, arena: std.mem.Allocator, out: *std.ArrayList(Element))
             // A container (a list, a listbox) holds its rows, tabs and options
             // as elements of their own.
             const holds = holdsElements(it.role);
-            if (!holds) f.claimed = true;
+            if (it.role == .text_field and it.expose_controls and !it.password) {
+                f.editor_content = true;
+            } else if (holds) {
+                f.editor_content = false;
+            } else {
+                f.claimed = true;
+            }
             const place: u32 = if (it.role != .option) 0 else if (options.getPtr(container)) |count| place: {
                 count.* += 1;
                 break :place count.*;
@@ -309,6 +327,7 @@ pub fn tree(c: *Context, arena: std.mem.Allocator, out: *std.ArrayList(Element))
             try out.append(arena, .{ .id = n.id, .role = .button, .label = label, .rect = vis, .container = container, .implied = true });
             continue;
         }
+        if (f.editor_content) continue;
         switch (n.content) {
             .text => |t| {
                 // Heard whole, though it may be drawn cut to fit.

@@ -22,6 +22,10 @@
 //! results owns staleness (a request generation, a ticket, a controller
 //! such as a search library's) and should not offer rows that are stale.
 //! Nothing here allocates or keeps a pointer between calls.
+//!
+//! The drawn overlay (`Session`, `draw`) sits on top of these helpers:
+//! a provider's `poll(revision, query)` supplies grouped rows and match
+//! spans, and the view drops a reply whose revision is not the request.
 const std = @import("std");
 const ui = @import("../ui/ui.zig");
 
@@ -138,7 +142,7 @@ pub const Composition = struct {
         const edits_key = c.input.key == .backspace or c.input.key == .delete;
         var f: Frame = .{ .was_active = s.active, .text_op = c.input.chars.len > 0 or edits_key, .marking = false };
         for (c.input.ops) |op| switch (op) {
-            .insert, .select => f.text_op = true,
+            .insert, .select, .replace_range => f.text_op = true,
             .command => |cmd| if (cmd != .copy and ofCommand(cmd, .{}) == null) {
                 f.text_op = true;
             },
@@ -245,6 +249,16 @@ fn without(c: *ui.Context, ops: []const ui.TextOp, i: usize) []const ui.TextOp {
     return rest;
 }
 
+const drawn = @import("picker_view.zig");
+pub const Session = drawn.Session;
+pub const Offer = drawn.Offer;
+pub const Item = drawn.Item;
+pub const Match = drawn.Match;
+pub const Phase = drawn.Phase;
+pub const Event = drawn.Event;
+pub const ViewOptions = drawn.Options;
+pub const draw = drawn.draw;
+
 const testing = std.testing;
 
 test "step wraps or clamps, and an absent highlight counts as the first row" {
@@ -289,6 +303,7 @@ test "reconcile keeps a surviving row and falls back when it is gone" {
 
 test {
     _ = @import("picker_tests.zig");
+    _ = drawn;
 }
 
 test "keys leave input alone unless asked to consume it" {

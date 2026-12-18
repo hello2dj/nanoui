@@ -1,7 +1,22 @@
 # Use a provider with kit.picker
 
+`kit.picker.draw` is the drawn overlay: the app holds a `Session` and a
+provider whose `poll(revision, query)` returns an `Offer` (stable ids,
+groups, match spans, enabled flags). The view owns the query field (with
+IME), keyboard motion, empty / loading / error states, Escape and focus
+return, and listbox / option roles. Ranking, search and running the
+chosen action stay in `poll` and the `Event.activate` handler. A reply
+whose revision is not the session's current request is dropped.
+
+Call `draw` before overlays that also bind Escape (`kit.dialog`): the
+card sits on a higher layer. Give each picker on screen its own
+`Options.id` and layer. Widget tests live in `src/kit/picker_view_tests.zig`.
+
 Use [Collection Picker](../examples/collection-picker/main.zig) for the
-query field, focus return and result roles. The [in-memory provider fixture](../src/kit/picker_tests.zig)
+query field, focus return and result roles, and [Async Picker](../examples/picker-async/main.zig)
+(`zig build run-picker-async`, `zig build test-picker-async`) for a runnable
+example with loading, empty, error/retry, disabled rows, stale-revision
+rejection, and IME composition guards. The [in-memory provider fixture](../src/kit/picker_tests.zig)
 delivers independent replies in the order chosen by the test. It exercises
 loading, empty and failed queries, Retry, disabled rows, and IME input.
 
@@ -36,3 +51,6 @@ controller instead of storing callback state in the frame arena.
   `Composition.end` afterward. While input belongs to the text field,
   leave composition and editing keys with the field. Enter must not
   activate a stale row in the same frame that changes the query.
+- Platform accessibility selection announcements (`AXSelectedRowsChanged`,
+  iOS/Android announcements, UIA selection events) are deduplicated
+  automatically in [accessibility.md](accessibility.md#picker-selection-announcements-and-semantics).

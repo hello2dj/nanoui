@@ -24,11 +24,15 @@ pub const PageDropPhase = window_types.PageDropPhase;
 pub const PageDropOffer = window_types.PageDropOffer;
 pub const PageDropEvent = window_types.PageDropEvent;
 pub const PageFileDrop = window_types.PageFileDrop;
+pub const PageFileDrag = window_types.PageFileDrag;
 pub const PageDownloadRequest = window_types.PageDownloadRequest;
 pub const PageDownloadStatus = window_types.PageDownloadStatus;
 pub const PageDownloadResult = window_types.PageDownloadResult;
 pub const PageDownloadDestination = window_types.PageDownloadDestination;
 pub const PageDownload = window_types.PageDownload;
+pub const PageNavigationDecision = window_types.PageNavigationDecision;
+pub const PageNavigationRequest = window_types.PageNavigationRequest;
+pub const PageNavigationPolicy = window_types.PageNavigationPolicy;
 pub const Content = window_types.Content;
 pub const TitleBar = window_types.TitleBar;
 pub const Callback = window_types.Callback(Window);
@@ -43,6 +47,9 @@ pub fn controllerClass() objc.Class {
 }
 
 pub const Window = struct {
+    pub const Timer = @import("../apple_window_timer.zig").Timer;
+    pub const after = @import("../apple_window_timer.zig").after;
+
     app: *App,
     /// Made once UIKit runs (`realize`): before, the window is its options.
     controller: ?objc.Object = null,
@@ -72,6 +79,7 @@ pub const Window = struct {
     /// On screen: the root of the UIWindow, or presented over it.
     shown: bool = false,
     closed: bool = false,
+    text_share: ?*@import("share_text.zig").Request = null,
     title: [256:0]u8 = @splat(0),
 
     pub fn create(app: *App, options: Options) !*Window {
@@ -152,6 +160,17 @@ pub const Window = struct {
         }
     }
 
+    /// iOS has no prepared-file drag session; capture always returns null.
+    pub fn pageFileDragGesture(_: *const Window) ?window_types.PageFileDrag.Gesture {
+        return null;
+    }
+
+    /// iOS pages cannot start an AppKit-style file drag (`UIDragInteraction`
+    /// file promises are a follow-up, as inbound drops are).
+    pub fn startPageFileDrag(_: *Window, _: window_types.PageFileDrag) !void {
+        return error.FileDragUnsupported;
+    }
+
     /// Starts an explicit GET navigation with optional per-request headers.
     /// Queued if called before UIKit creates the underlying page view.
     pub fn loadPageRequest(self: *Window, req: PageRequest) page_request.Error!void {
@@ -202,6 +221,8 @@ pub const Window = struct {
         // Closed before the screen changes: a frame UIKit runs meanwhile
         // (of the window under it, showing again) may close it too.
         self.closed = true;
+        @import("../apple_window_timer.zig").close(self);
+        const share_completion = @import("share_text.zig").ownerClosed(self);
         self.wanted = false;
         scenes.closeOwn(self);
         for (self.app.pending_scenes.items, 0..) |w, i| if (w == self) {
@@ -226,6 +247,7 @@ pub const Window = struct {
         app.removeWindow(self);
         app.gpa.destroy(self);
         app.refocus();
+        if (share_completion) |completion| completion.call();
     }
 
     /// On screen, over the windows shown before it (or as the screen's own,

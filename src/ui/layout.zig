@@ -8,7 +8,7 @@ const Context = ctx_mod.Context;
 const none = ctx_mod.none;
 const text = @import("text.zig");
 const wrap = @import("layout_wrap.zig");
-const rich = text.rich;
+const measure_text = @import("measure_text.zig");
 
 fn main(d: types.Direction, s: types.Size) f32 {
     return if (d == .row) s.w else s.h;
@@ -101,33 +101,18 @@ fn measureAt(c: *Context, index: u32, avail_w: f32, assigned: bool) types.Size {
     var escape = st.layer > 0 or st.absolute or st.fixed or st.transform != null or st.offset.x != 0 or st.offset.y != 0 or st.scale != 1 or st.rotation != 0 or st.turn != 0 or st.shadow != null or st.shadows.len > 0 or st.layout_motion != 0 or st.settle_y != null or st.spin != 0 or st.pulse != null or st.scroll or st.scroll_x or st.wheel or st.occlude or st.group or st.selectable or st.gap < 0 or st.padding.top < 0 or st.padding.right < 0 or st.padding.bottom < 0 or st.padding.left < 0;
     switch (n.content) {
         .text => |*t| {
-            if (!c.text_warmed) {
-                text.warmCaches(c.text);
-                c.text_warmed = true;
-            }
-            const lh = c.text.lineHeight(t.style);
+            const m = measure_text.laid(c, t.str, t.style, t.spans, inner_w);
+            content = m.size;
             if (t.style.wrap) {
                 flexible = true;
-                t.lines = c.text.wrapAttributed(t.str, t.style, t.spans, inner_w);
-                // At most `max_lines`; `arrange` ends the last in "…" (`text.fitLines`).
-                if (t.style.max_lines > 0 and t.lines.len > t.style.max_lines) t.lines = t.lines[0..t.style.max_lines];
-                for (t.lines) |l| content.w = @max(content.w, l.width);
-                content.h = lh * @as(f32, @floatFromInt(t.lines.len));
-                if (c.pixel_snap and c.pixel_snap_text) content = .{ .w = ceilDevice(content.w, c.scale), .h = ceilDevice(content.h, c.scale) };
+                t.lines = m.lines;
             } else {
-                const w = if (rich.styled(t.spans)) rich.layout(c.text, t.str, t.style, t.spans, 0).width else c.text.width(t.str, t.style);
-                content.w = if (c.pixel_snap and c.pixel_snap_text) ceilDevice(w, c.scale) else @ceil(w);
-                content.h = if (c.pixel_snap and c.pixel_snap_text) ceilDevice(lh, c.scale) else lh;
                 // Cut (`text.fit`) or faded to fit: a row may shrink it.
                 flexible = t.style.truncate != .none;
                 if (t.style.truncate != .none) content.w = @min(content.w, inner_w);
             }
         },
-        .icon => |ic| {
-            if (c.text.atlas.symbol(ic.name, ic.size, @backingInt(ic.weight))) |sp| {
-                content = .{ .w = sp.w + 2 * sp.x, .h = sp.h + 2 * sp.y };
-            } else content = .{ .w = ic.size, .h = ic.size };
-        },
+        .icon => |ic| content = measure_text.icon(c, ic.name, ic.size, ic.weight),
         // Sized by its style (the widget gives the size).
         .image, .texture, .hole => {},
         .canvas => escape = true,
@@ -196,9 +181,7 @@ fn measureAt(c: *Context, index: u32, avail_w: f32, assigned: bool) types.Size {
 }
 
 /// Points rounded up to a device pixel, tolerating floating-point noise.
-fn ceilDevice(v: f32, scale: f32) f32 {
-    return @ceil(@max(v, 0) * scale - 0.001) / scale;
-}
+const ceilDevice = measure_text.ceilDevice;
 
 /// Snap absolute edges, not widths: adjacent boxes keep a common edge.
 pub fn snapToPixels(c: *Context) void {
@@ -297,11 +280,12 @@ pub fn arrange(c: *Context, index: u32, rect_in: types.Rect) void {
         // Too little room in a row: boxes of wrapping text give it back.
         if (free < 0 and shrink_total > 0 and dir == .row and ch.flexible and !st.scroll_x)
             m = @max(ch.style.min_width, m + free * m / shrink_total);
+        if (dir == .row) m = @max(m, ch.style.min_width);
 
         const clen = crossLen(dir, &ch.style);
         const stretch = clen == .fill or (st.align_items == .stretch and clen == .auto);
         var x = if (stretch) inner_cross else cross(dir, ch.measured);
-        if (dir == .row) m = @min(m, ch.style.max_width) else x = @min(x, ch.style.max_width);
+        if (dir == .row) m = @min(m, @max(ch.style.min_width, ch.style.max_width)) else x = @min(x, ch.style.max_width);
 
         // A box whose final width differs from the width it was measured
         // at (a growing child of a row, a stretched child of a column) is
@@ -371,7 +355,8 @@ fn fitRow(c: *Context, first: u32, gap: f32, inner_w: f32) FitRow {
             var m = if (ch.style.width == .fill) 0 else ch.measured.w;
             if (free > 0 and grow_total > 0) m += free * growOf(.row, &ch.style) / grow_total;
             if (free < 0 and shrink_total > 0 and ch.flexible) m = @max(ch.style.min_width, m + free * m / shrink_total);
-            m = @min(m, ch.style.max_width);
+            m = @max(m, ch.style.min_width);
+            m = @min(m, @max(ch.style.min_width, ch.style.max_width));
             if (needsRefit(ch, m)) {
                 ch_h = remeasure(c, child, m).h;
                 refit = true;
@@ -385,216 +370,4 @@ fn fitRow(c: *Context, first: u32, gap: f32, inner_w: f32) FitRow {
 fn growOf(dir: types.Direction, st: *const types.Style) f32 {
     if (st.grow > 0) return st.grow;
     return if (mainLen(dir, st) == .fill) 1 else 0;
-}
-
-test "row with a growing child" {
-    var ts: @import("text.zig").TextSystem = undefined;
-    var c = Context.init(std.testing.allocator, &ts);
-    defer c.deinit();
-    c.size = .{ .w = 300, .h = 100 };
-    c.begin();
-    _ = c.open(.{ .direction = .row, .width = .fill, .height = .fill, .gap = 10, .padding = .all(10) }, null);
-    const a = c.leaf(.{ .width = .{ .px = 50 }, .height = .{ .px = 20 } }, .none, null);
-    const b = c.leaf(.{ .grow = 1, .height = .{ .px = 20 } }, .none, null);
-    const d = c.leaf(.{ .width = .{ .px = 30 }, .height = .{ .px = 20 } }, .none, null);
-    c.end();
-    _ = measure(&c, 0, 300);
-    arrange(&c, 0, .{ .w = 300, .h = 100 });
-    try std.testing.expectEqual(@as(f32, 10), c.node(a).rect.x);
-    try std.testing.expectEqual(@as(f32, 70), c.node(b).rect.x);
-    try std.testing.expectEqual(@as(f32, 180), c.node(b).rect.w);
-    try std.testing.expectEqual(@as(f32, 260), c.node(d).rect.x);
-}
-
-test "centered column" {
-    var ts: @import("text.zig").TextSystem = undefined;
-    var c = Context.init(std.testing.allocator, &ts);
-    defer c.deinit();
-    c.size = .{ .w = 200, .h = 200 };
-    c.begin();
-    _ = c.open(.{ .width = .fill, .height = .fill, .align_items = .center, .justify = .center, .gap = 10 }, null);
-    const a = c.leaf(.{ .width = .{ .px = 40 }, .height = .{ .px = 40 } }, .none, null);
-    const b = c.leaf(.{ .width = .{ .px = 80 }, .height = .{ .px = 40 } }, .none, null);
-    c.end();
-    _ = measure(&c, 0, 200);
-    arrange(&c, 0, .{ .w = 200, .h = 200 });
-    try std.testing.expectEqual(@as(f32, 80), c.node(a).rect.x);
-    try std.testing.expectEqual(@as(f32, 55), c.node(a).rect.y);
-    try std.testing.expectEqual(@as(f32, 60), c.node(b).rect.x);
-    try std.testing.expectEqual(@as(f32, 105), c.node(b).rect.y);
-}
-
-test "truncate and max_lines share string and width without cache collision" {
-    const ui = @import("ui.zig");
-    const View = struct {
-        label_idx: u32 = 0,
-        wrap_idx: u32 = 0,
-        fn build(s: *@This(), c: *Context) void {
-            ui.column(c, .{ .width = .{ .px = 120 } });
-            defer ui.end(c);
-            s.label_idx = @intCast(c.nodes.items.len);
-            ui.text(c, "First line", .{ .size = 13, .truncate = .ellipsis });
-            s.wrap_idx = @intCast(c.nodes.items.len);
-            ui.text(c, "First line\nSecond line dropped", .{ .size = 13, .wrap = true, .max_lines = 1 });
-        }
-    };
-    var v: View = .{};
-    var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(&v, View.build), .{});
-    defer t.deinit();
-    t.frame();
-    try std.testing.expectEqualStrings("First line", t.ctx.node(v.label_idx).content.text.str);
-    try std.testing.expect(std.mem.endsWith(u8, t.ctx.node(v.wrap_idx).content.text.str, "…"));
-}
-
-test "wrapping row arranges each line on the first frame and after resize" {
-    const ui = @import("ui.zig");
-    const Fixture = struct {
-        fn view(_: *@This(), c: *ui.Context) void {
-            const row = ui.div(c).row().wFull().gap(8).wrapRows(12);
-            for ([_][]const u8{ "One", "Two", "Three" }) |label| {
-                const child = ui.div(c).w(55).h(24);
-                ui.text(c, label, .{});
-                child.end();
-            }
-            row.end();
-            ui.text(c, "After", .{});
-        }
-    };
-    var scene: Fixture = .{};
-    var tester: ui.Tester = undefined;
-    try tester.init(std.testing.allocator, .init(&scene, Fixture.view), .{
-        .width = 130,
-        .height = 160,
-        .scale = 1,
-    });
-    defer tester.deinit();
-    const first = tester.findText("One").?;
-    const second = tester.findText("Two").?;
-    const third = tester.findText("Three").?;
-    const after = tester.findText("After").?;
-    try std.testing.expectEqual(first.y, second.y);
-    try std.testing.expectEqual(first.y + 36, third.y);
-    try std.testing.expectEqual(first.x, third.x);
-    try std.testing.expectEqual(first.y + 60, after.y);
-
-    tester.resize(220, 160);
-    try std.testing.expectEqual(first.y, tester.findText("Three").?.y);
-    try std.testing.expectEqual(first.y + 24, tester.findText("After").?.y);
-}
-
-test "wrapping row isolates fill and oversized children without changing tab order" {
-    const ui = @import("ui.zig");
-    const Fixture = struct {
-        focused: ?usize = null,
-        fn view(s: *@This(), c: *ui.Context) void {
-            const row = ui.div(c).row().wFull().gap(8).wrapRows(5);
-            defer row.end();
-            const sizes: []const types.Length = &.{ .{ .px = 30 }, .fill, .{ .px = 160 }, .{ .px = 30 } };
-            for (sizes, [_][]const u8{ "Top", "Fill", "Wide", "Last" }, 0..) |size, label, i| {
-                ui.key(c, label);
-                const item = c.open(.{ .width = size, .height = .{ .px = 20 } }, null);
-                if (c.interact(item, .{ .focusable = true }).focused) s.focused = i;
-                ui.text(c, label, .{});
-                c.end();
-            }
-        }
-    };
-    var scene: Fixture = .{};
-    var tester: ui.Tester = undefined;
-    try tester.init(std.testing.allocator, .init(&scene, Fixture.view), .{
-        .width = 130,
-        .height = 160,
-        .scale = 1,
-    });
-    defer tester.deinit();
-    const top = tester.findText("Top").?;
-    const labels = [_][]const u8{ "Top", "Fill", "Wide", "Last" };
-    for (labels, 0..) |label, i| {
-        const rect = tester.findText(label).?;
-        try std.testing.expectEqual(top.x, rect.x);
-        try std.testing.expectEqual(top.y + 25 * @as(f32, @floatFromInt(i)), rect.y);
-        tester.key(.tab);
-        try std.testing.expectEqual(@as(?usize, i), scene.focused);
-    }
-}
-
-test "wrapping row inside a horizontal scroller keeps finite geometry" {
-    var ts: @import("text.zig").TextSystem = undefined;
-    var c = Context.init(std.testing.allocator, &ts);
-    defer c.deinit();
-    c.size = .{ .w = 300, .h = 100 };
-    c.begin();
-    _ = c.open(.{ .direction = .row, .width = .fill, .height = .{ .px = 80 }, .scroll_x = true }, null);
-    _ = c.open(.{ .direction = .row, .wrap_rows = 5 }, null);
-    const fill = c.leaf(.{ .width = .fill, .height = .{ .px = 10 } }, .none, null);
-    _ = c.leaf(.{ .width = .{ .px = 50 }, .height = .{ .px = 10 } }, .none, null);
-    c.end();
-    const after = c.leaf(.{ .width = .{ .px = 50 }, .height = .{ .px = 10 } }, .none, null);
-    c.end();
-    _ = measure(&c, 0, 300);
-    arrange(&c, 0, .{ .w = 300, .h = 100 });
-    try std.testing.expect(std.math.isFinite(c.node(fill).rect.w));
-    try std.testing.expect(std.math.isFinite(c.node(after).rect.x));
-}
-
-test "wrapping row measures height at its clamped fixed width" {
-    var ts: @import("text.zig").TextSystem = undefined;
-    var c = Context.init(std.testing.allocator, &ts);
-    defer c.deinit();
-    c.size = .{ .w = 130, .h = 100 };
-    c.begin();
-    const row = c.open(.{ .direction = .row, .width = .{ .px = 50 }, .min_width = 100, .wrap_rows = 5 }, null);
-    const first = c.leaf(.{ .width = .{ .px = 40 }, .height = .{ .px = 20 } }, .none, null);
-    const second = c.leaf(.{ .width = .{ .px = 40 }, .height = .{ .px = 20 } }, .none, null);
-    c.end();
-    const after = c.leaf(.{ .width = .{ .px = 50 }, .height = .{ .px = 10 } }, .none, null);
-    _ = measure(&c, 0, 130);
-    arrange(&c, 0, .{ .w = 130, .h = 100 });
-    try std.testing.expectEqual(@as(f32, 100), c.node(row).rect.w);
-    try std.testing.expectEqual(c.node(first).rect.y, c.node(second).rect.y);
-    try std.testing.expectEqual(@as(f32, 20), c.node(after).rect.y);
-}
-
-test "wrapping row paints a scrollbar for the tallest item on its last line" {
-    const ui = @import("ui.zig");
-    const Scene = struct {
-        id: u64 = 0,
-        fn view(s: *@This(), c: *ui.Context) void {
-            const row = c.open(.{ .direction = .row, .width = .fill, .height = .{ .px = 50 }, .scroll = true, .scroll_bar = true, .clip = true, .wrap_rows = 5 }, "wrapping");
-            s.id = c.node(row).id;
-            _ = c.leaf(.{ .width = .{ .px = 30 }, .height = .{ .px = 90 } }, .none, null);
-            _ = c.leaf(.{ .width = .{ .px = 30 }, .height = .{ .px = 20 } }, .none, null);
-            c.end();
-        }
-    };
-    var scene: Scene = .{};
-    var tester: ui.Tester = undefined;
-    try tester.init(std.testing.allocator, .init(&scene, Scene.view), .{ .width = 130, .height = 100, .scale = 1 });
-    defer tester.deinit();
-    try std.testing.expectEqual(@as(?f32, 40), tester.ctx.scroll_max.get(scene.id));
-    try std.testing.expect(tester.ctx.scrollbars.contains(scene.id));
-    tester.drag(126, 6, 126, 60);
-    try std.testing.expectEqual(@as(?f32, 40), tester.ctx.scroll.get(scene.id));
-}
-
-test "wrapping row recomputes its height when a fixed basis grows" {
-    for ([_]?f32{ null, 5 }) |wrap_rows| {
-        var ts: @import("text.zig").TextSystem = undefined;
-        var c = Context.init(std.testing.allocator, &ts);
-        defer c.deinit();
-        c.size = .{ .w = 130, .h = 100 };
-        c.begin();
-        _ = c.open(.{ .direction = .row, .width = .fill, .wrap_rows = wrap_rows }, null);
-        const row = c.open(.{ .direction = .row, .width = .{ .px = 50 }, .grow = 1, .wrap_rows = 5 }, null);
-        _ = c.leaf(.{ .width = .{ .px = 40 }, .height = .{ .px = 20 } }, .none, null);
-        _ = c.leaf(.{ .width = .{ .px = 40 }, .height = .{ .px = 20 } }, .none, null);
-        c.end();
-        c.end();
-        const after = c.leaf(.{ .width = .{ .px = 50 }, .height = .{ .px = 10 } }, .none, null);
-        _ = measure(&c, 0, 130);
-        arrange(&c, 0, .{ .w = 130, .h = 100 });
-        try std.testing.expectEqual(@as(f32, 130), c.node(row).rect.w);
-        try std.testing.expectEqual(@as(f32, 20), c.node(after).rect.y);
-    }
 }

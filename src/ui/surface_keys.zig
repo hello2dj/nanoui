@@ -150,6 +150,9 @@ pub fn shortcutKey(event: objc.Object, code: u16, ignoring: u21, shift: bool) u2
 
 /// A key press, as `keyDown:` has it.
 pub fn deliver(s: *Surface, event: objc.Object) void {
+    if (s.frame_log) |*log| {
+        if (log.pending_input == null) log.pending_input = .{ .kind = .key, .received_t = cf.CACurrentMediaTime() };
+    }
     const tok = s.token();
     const code = objc.msg(u16, event, "keyCode", .{});
     const flags = objc.msg(objc.NSUInteger, event, "modifierFlags", .{});
@@ -206,7 +209,7 @@ pub fn deliver(s: *Surface, event: objc.Object) void {
     in.key = keyOf(code);
     var buf: [64]u8 = undefined;
     var n: usize = 0;
-    if (in.key == null and !in.cmd and !in.ctrl) {
+    if (in.key == null and !in.cmd and !in.ctrl and s.ctx.focused_text == null) {
         const chars = objc.fromNSString(objc.msg(?objc.Object, event, "characters", .{}));
         // Printable text only: no controls, no function keys (U+F700…).
         var i: usize = 0;

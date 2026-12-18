@@ -51,6 +51,17 @@ fits Android: nanoui translates the one and asks Android's resolver instead.
 
 Not yet: pages, TalkBack accessibility, more than three buttons in a message, and predictive Back's animation. See the [Android roadmap](roadmap.md#android) and [benchmarks](benchmarks.md#android).
 
+## App activity
+
+Set `App.Options.on_activity = .{ .ctx = &state, .func = activityChanged }`
+to receive `nanoui.MobileActivity` on the app thread during `App.run`. The
+first call gives the current Activity state. Android's start and stop
+callbacks drive the transitions, so a change of window focus leaves the state
+alone. Keep the callback context alive through `run`.
+
+Build `mobile-activity` for Android and send the example Home, then reopen it.
+Its activity history and `adb logcat -s nanoui` show the transitions.
+
 ## Interaction feedback
 
 `nanoui.haptics.selection`, `impact`, and `notify` request interaction
@@ -94,6 +105,56 @@ staged path. After reading the copy, remove it and its staging folder and
 release the paths with `dialog.freePaths`. The activity owns unfinished
 copies and cleanup on activity teardown. This entry point is for one file.
 
+## Scoped document reads
+
+For large files that should stream directly from the provider without a full
+temporary copy in cache, call `dialog.readDocumentForWindow(owner, options)` on
+the app thread while `owner` is shown. `options.on_chunk` runs on a worker
+thread and returns `false` to stop early; `options.on_complete` runs once on
+the app thread after the file descriptor grant is closed, including on window
+close or `max_bytes` overflow. Supply `NanoUIActivity` hooks:
+
+```java
+public boolean nanouiOpenScopedDocument(String[] extensions, int serial);
+public void nanouiCancelScopedDocument(int serial);
+private static native void nanouiScopedDocumentAnswered(int serial, int fd);
+```
+
+Open `ACTION_OPEN_DOCUMENT`, obtain a read-only `ParcelFileDescriptor` via
+`getContentResolver().openFileDescriptor(uri, "r")`, detach its integer FD with
+`detachFd()`, and pass it to `nanouiScopedDocumentAnswered(serial, fd)` (or
+`-1` when cancelled, `-2` on failure). NanoUI takes ownership of `fd`, polls for
+cancellation alongside reads, and closes it once before invoking
+`on_complete`.
+
+## Sharing text
+
+Call `nanoui.shell.shareTextForWindow(window, text, ctx, done)` from the app
+thread when a window is shown. Keep the callback context alive until the
+completion, including across `on_close`. Supply
+`dev.nanoui.android.NanoUIActivity` or a subclass through `android.apk`’s `activity` option.
+The Activity implements these hooks:
+
+```java
+public boolean nanouiShareText(String text, int serial);
+public void nanouiCancelShare(int serial);
+private static native void nanouiShareAnswered(int serial, int result);
+```
+
+The Activity queues the share on its UI thread and returns true if accepted.
+Use an `ACTION_SEND` intent with MIME type `text/plain` and `EXTRA_TEXT`,
+wrapped with `Intent.createChooser`. Keep the request code and its serial
+until the chooser returns. Report 1 when Android confirms target selection,
+0 when the chooser returns without a confirmed selection, and 2 when
+presentation fails. Deliver one answer per serial. A choice callback alone
+does not cover Back or dismissal. Report selection only when the platform
+supplies that result.
+
+`nanouiCancelShare` withdraws a queued request or finishes the chooser
+activity for its matching request code. The Zig side reports owner closure
+and ignores late results. Test with a visible owner, non-ASCII text, Back,
+a selected target, and closing the owner while a chooser is pending.
+
 ## Accessibility for a custom Activity
 
 An app with its own Android accessibility provider can attach a host using
@@ -112,13 +173,36 @@ Callbacks run on the NanoUI app thread. Queue actions asynchronously and
 avoid synchronous calls that change the view or host. Remove
 the host before destroying its context.
 
-Forward a click or adjustable step to
+Forward an accessibility action with
 `nanoui.android.access.request(snapshot.window, element.id, action)`.
 This can run on Android's thread. A queued request is checked against the
 current visible tree before delivery. A snapshot with window ID zero
-clears the previously published nodes. Discard actions from older window
-IDs. The bridge supports activation and increment/decrement. Native text
-editing actions are outside this contract.
+clears previously published nodes and restarts with a fresh window ID if
+re-enabled, dropping stale actions from older window IDs. In addition to
+activation (`.activate` on buttons, toggles, rows, options, and `.text_field`)
+and adjustable steps (`.increment`, `.decrement`), focused `.text_field`
+elements expose `snapshot.selection` in UTF-16 offsets (omitted when
+`element.password` is set) and support `.set_selection`, `.paste`, `.select_all`,
+and—for non-password fields—`.copy` and `.cut`, cancelling active IME
+composition cleanly so edits and selection are never overwritten.
+
+A custom editor that draws a long document publishes it with
+`ui.access.document`. `snapshot.documents` lists each published document
+(paragraph ids, UTF-8 text, view-point rects, a selection that may span
+paragraphs). Map paragraphs to virtual nodes and implement traversal in
+the app's provider; nanoui ships no Java. `Action.set_selection` may set
+`paragraph` to a published paragraph id (UTF-16 offsets inside that
+paragraph). The action becomes `Input.a11y_select` on the next frame so
+the editor applies it through its own text operations. `paragraph` 0 keeps
+the existing focused-field buffer path. Password editors publish no
+paragraph text. `snapshot.misspellings` is the focused field's UTF-8
+misspelled ranges (`FocusedText.misspellings`), empty for passwords.
+
+For picker
+listboxes, `snapshot.announcement` and `snapshot.selected_option` publish at
+most one deduplicated announcement when the active `.option` changes across
+frames (without duplicating across filter revisions that preserve the same
+active option).
 
 ## Edit menu
 

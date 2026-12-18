@@ -4,6 +4,7 @@
 //! are GTK 3's.
 const std = @import("std");
 const gtk = @import("gtk.zig");
+const titlebar = @import("titlebar.zig");
 const App = @import("app.zig").App;
 const Surface = @import("surface.zig").Surface;
 const Page = @import("../page_webkitgtk.zig").Page;
@@ -20,11 +21,15 @@ pub const PageDropPhase = window_types.PageDropPhase;
 pub const PageDropOffer = window_types.PageDropOffer;
 pub const PageDropEvent = window_types.PageDropEvent;
 pub const PageFileDrop = window_types.PageFileDrop;
+pub const PageFileDrag = window_types.PageFileDrag;
 pub const PageDownloadRequest = window_types.PageDownloadRequest;
 pub const PageDownloadStatus = window_types.PageDownloadStatus;
 pub const PageDownloadResult = window_types.PageDownloadResult;
 pub const PageDownloadDestination = window_types.PageDownloadDestination;
 pub const PageDownload = window_types.PageDownload;
+pub const PageNavigationDecision = window_types.PageNavigationDecision;
+pub const PageNavigationRequest = window_types.PageNavigationRequest;
+pub const PageNavigationPolicy = window_types.PageNavigationPolicy;
 pub const Content = window_types.Content;
 pub const TitleBar = window_types.TitleBar;
 pub const Callback = window_types.Callback(Window);
@@ -36,7 +41,11 @@ pub const NativeView = window_types.NativeView;
 pub const Frame = struct { x: f64, y: f64, width: f64, height: f64 };
 
 pub const Window = struct {
+    pub const Timer = @import("window_timer.zig").Timer;
+    pub const after = @import("window_timer.zig").after;
+
     app: *App,
+    main_thread: ?std.Thread.Id = null,
     /// Null when headless (snapshots without a display).
     gtkwindow: ?*gtk.Widget,
     surface: ?*Surface = null,
@@ -50,6 +59,10 @@ pub const Window = struct {
     height: f64 = 0,
     theme: ?ui.Theme = null,
     title_bar: TitleBar = .default,
+    /// Empty space in the app's title bar also moves the decorated window.
+    title_band: bool = false,
+    controls: ?titlebar.Controls = null,
+    drag: @import("window_drag.zig").Drag = .{},
     on_close: ?Callback = null,
     should_close: ?ShouldClose = null,
     closed: bool = false,
@@ -63,7 +76,7 @@ pub const Window = struct {
         const g = &gtk.api;
         const self = try app.gpa.create(Window);
         errdefer app.gpa.destroy(self);
-        self.* = .{ .app = app, .gtkwindow = null, .title_bar = options.title_bar, .on_close = options.on_close, .should_close = options.should_close, .width = options.width, .height = options.height, .theme = options.theme };
+        self.* = .{ .app = app, .main_thread = std.Thread.getCurrentId(), .gtkwindow = null, .title_bar = options.title_bar, .on_close = options.on_close, .should_close = options.should_close, .width = options.width, .height = options.height, .theme = options.theme };
         var page_options: ?PageOptions = null;
         switch (options.content) {
             .page => |p| page_options = p,
@@ -113,7 +126,6 @@ pub const Window = struct {
         if (page_options) |p| {
             if (Page.create(self, p)) |made| {
                 self.page = made;
-                if (gtk.v4) gtk.v4api.gtk_window_set_child(win, made.view) else gtk.v3.gtk_container_add(win, made.view);
             } else |err| switch (err) {
                 error.WebKitMissing => {
                     std.log.warn("nanoui: no WebKitGTK for this window: showing a notice instead", .{});
@@ -122,7 +134,17 @@ pub const Window = struct {
                 else => return err,
             }
         }
-        if (self.view) |v| self.surface = try Surface.create(self, v, options.theme);
+        if (self.view) |v| self.surface = try Surface.create(self, titlebar.wrap(self, v), options.theme);
+        const child = if (self.page) |p| p.view else self.surface.?.area;
+        self.drag.attach(self, child);
+        self.title_band = options.decorations and options.title_bar == .hidden and options.layer_shell == null;
+        if (self.title_band) titlebar.hide(win);
+        if (self.title_band and !options.hide_caption_buttons) {
+            self.controls = .{};
+            self.controls.?.attach(self, child);
+        } else if (gtk.v4) {
+            gtk.v4api.gtk_window_set_child(win, child);
+        } else gtk.v3.gtk_container_add(win, child);
         if (options.x != null and options.y != null) self.setPosition(options.x.?, options.y.?) else self.center();
         if (options.always_on_top) self.setAlwaysOnTop(true);
         if (options.opacity < 1) self.setOpacity(options.opacity);
@@ -200,6 +222,12 @@ pub const Window = struct {
     fn finish(self: *Window) void {
         if (self.closed) return;
         self.closed = true;
+        self.drag.detach();
+        // GTK 4 has already let go of the buttons: `on_close` may still call
+        // `setResizable` or `setFullScreen`, which must not reach them.
+        if (self.controls) |*controls| controls.stop();
+        self.controls = null;
+        @import("window_timer.zig").close(self);
         self.cancelFileChooser();
         if (self.on_close) |cb| cb.func(cb.ctx, self);
         if (self.page) |p| p.destroy();
@@ -299,6 +327,7 @@ pub const Window = struct {
     pub fn setResizable(self: *Window, on: bool) void {
         const win = self.gtkwindow orelse return;
         gtk.api.gtk_window_set_resizable(win, @intFromBool(on));
+        if (self.controls) |*controls| controls.update(self);
     }
 
     pub fn setAlwaysOnTop(self: *Window, on: bool) void {
@@ -333,12 +362,13 @@ pub const Window = struct {
     pub fn setFullScreen(self: *Window, on: bool) void {
         self.full_screen = on;
         const win = self.gtkwindow orelse return;
+        if (self.controls) |*controls| controls.update(self);
         if (on) gtk.api.gtk_window_fullscreen(win) else gtk.api.gtk_window_unfullscreen(win);
     }
 
     pub fn show(self: *Window) void {
         const win = self.gtkwindow orelse return;
-        if (gtk.v4) gtk.v4api.gtk_widget_set_visible(win, 1) else gtk.v3.gtk_widget_show_all(win);
+        if (gtk.v4) gtk.api.gtk_widget_set_visible(win, 1) else gtk.v3.gtk_widget_show_all(win);
         gtk.api.gtk_window_present(win);
         if (self.surface) |s| gtk.api.gtk_widget_grab_focus(s.area);
         if (self.page) |p| gtk.api.gtk_widget_grab_focus(p.view);
@@ -346,7 +376,7 @@ pub const Window = struct {
 
     pub fn hide(self: *Window) void {
         const win = self.gtkwindow orelse return;
-        if (gtk.v4) gtk.v4api.gtk_widget_set_visible(win, 0) else gtk.v3.gtk_widget_hide(win);
+        gtk.api.gtk_widget_set_visible(win, 0);
     }
 
     /// Popovers are macOS's: none hides itself here.
@@ -391,6 +421,18 @@ pub const Window = struct {
     pub fn loadPageRequest(self: *Window, req: PageRequest) page_request.Error!void {
         const p = self.page orelse return error.NoPage;
         return p.loadRequest(req);
+    }
+
+    /// The current press of this window's opted-in page. UI thread only.
+    pub fn pageFileDragGesture(self: *const Window) ?window_types.PageFileDrag.Gesture {
+        const p = self.page orelse return null;
+        return p.fileDragGesture();
+    }
+
+    /// Starts a copy-only page file drag. UI thread only.
+    pub fn startPageFileDrag(self: *Window, offer: window_types.PageFileDrag) !void {
+        const p = self.page orelse return error.NoPage;
+        try p.startFileDrag(offer);
     }
 
     /// Shows entry `i` of `PageOptions.pages` (the bar's buttons).

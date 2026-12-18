@@ -26,6 +26,20 @@ pub fn lineEnd(s: []const u8, i: usize) usize {
     return j;
 }
 
+/// Start of the current paragraph, or of the preceding paragraph when already at a paragraph start.
+pub fn paragraphBackward(s: []const u8, pos: usize) usize {
+    const start = lineStart(s, pos);
+    if (start < pos or pos == 0) return start;
+    return lineStart(s, pos - 1);
+}
+
+/// End of the current paragraph, or of the following paragraph when already at a paragraph end.
+pub fn paragraphForward(s: []const u8, pos: usize) usize {
+    const end = lineEnd(s, pos);
+    if (end > pos or pos >= s.len) return end;
+    return lineEnd(s, pos + 1);
+}
+
 /// Use the clicked glyph for a word gesture, the nearest caret otherwise.
 pub fn pointerIndex(c: *Context, s: []const u8, style: @import("types.zig").TextStyle, x: f32, word: bool) usize {
     if (!word) return c.text.indexAt(s, style, x);
@@ -113,7 +127,7 @@ pub fn commitUndo(c: *Context, b: *tf.TextBuffer, e: *EditState, r: *const tf.Re
     // marked text joins the run, so undo after 日本 does not bring back
     // the kana it was composed from (NSTextView: one step).
     for (ops) |op| typing = typing and (op == .insert or op == .set_marked or op == .unmark);
-    e.undo.commit(b.text(), e.caret, r.changed, typing);
+    e.undo.commit(c.gpa, b.text(), e.caret, r.changed, typing);
 }
 
 pub fn updateCaretBlink(c: *Context, was_focused: bool, changed: bool, moved: bool) void {
@@ -134,7 +148,13 @@ pub fn caretVisible(c: *Context) bool {
 pub fn rehome(c: *Context, buffer: *tf.TextBuffer, id: u64) void {
     if (buffer.last_id != 0 and buffer.last_id != id and c.focus == buffer.last_id) {
         c.focus = id;
-        if (c.edits.fetchRemove(buffer.last_id)) |kv| c.edits.put(c.gpa, id, kv.value) catch {};
+        if (c.edits.fetchRemove(buffer.last_id)) |kv| {
+            const replaced = c.edits.fetchPut(c.gpa, id, kv.value) catch kv;
+            if (replaced) |value| {
+                var history = value.value.undo;
+                history.deinit(c.gpa);
+            }
+        }
     }
     buffer.last_id = id;
 }

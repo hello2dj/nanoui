@@ -111,11 +111,14 @@ pub const Surface = struct {
     after_frame: ?*const fn (ctx: ?*anyopaque, s: *Surface) bool = null,
     keys_released: ?KeysReleased = null,
     a11y_cache: a11y.State = .{},
+    text_services: @import("text_services_mac.zig").Host = .{},
     /// Behind a stage (`attachBackdrop`): presents in a transaction when
     /// native views or geometry move.
     hosted: bool = false,
-    /// The focused box after the last frame, and the tooltip shown.
+    /// The focused box after the last frame, the prior focus across AppKit
+    /// responder handoffs, and the tooltip shown.
     last_focus: u64 = 0,
+    prior_focus: u64 = 0,
     tip: ?[]const u8 = null,
     frame_log: ?FrameLog = null,
     frame_kind: frame_log_mod.Kind = .input,
@@ -174,6 +177,7 @@ pub const Surface = struct {
         }
         self.pacing_log = .open();
         objc.setZig(nsview, self);
+        self.text_services.attach(self);
         // A layer-hosting view: the Metal layer is ours.
         objc.msg(void, nsview, "setLayer:", .{renderer.layer});
         objc.msg(void, nsview, "setWantsLayer:", .{objc.YES});
@@ -239,6 +243,7 @@ pub const Surface = struct {
             }
             if (self.tracking) |t| objc.release(t);
             a11y.clearCache(self);
+            self.text_services.deinit(self);
             objc.autorelease(self.nsview);
             self.instances.deinit(self.gpa);
             self.pasted.deinit(self.gpa);
@@ -369,6 +374,7 @@ pub const Surface = struct {
         if (self.dead) return;
         @import("../window_lights.zig").Lights.sync(self.window, c.traffic_lights, c.title_bar_height);
         a11y.afterFrame(self);
+        self.text_services.afterFrame(self);
         @import("../play.zig").paint(self.gpa, &self.instances);
         self.frame_in_due = if (c.frame_in) |fi| now + @as(f64, fi) else 0;
         if (c.frame_in == null) self.wake.due = 0;
@@ -425,25 +431,7 @@ pub const Surface = struct {
         self.updatePacing(now, r.hot_changed);
     }
 
-    pub fn updatePacing(self: *Surface, now: f64, hot_changed: bool) void {
-        const c = &self.ctx;
-        const more = self.resizeStepping() or c.animating or hot_changed or c.input.down or self.scroll.active(now);
-        if (self.display_link != null) {
-            if (more) {
-                self.setRate(null);
-                self.setPaced(true);
-            } else if (c.frame_in != null) {
-                wake.at(self, self.frame_in_due); // not a slowed link: see there
-            } else if (c.time_driven != .none) {
-                self.setRate(if (c.time_driven == .fast) null else 1.0 / 24.0);
-                self.setPaced(true);
-            } else self.setPaced(false);
-        } else if (more or c.frame_in != null or c.time_driven != .none) self.scheduleTick();
-        if (!c.animating) {
-            self.last_frame_time = 0;
-            if (self.frame_log) |*fl| fl.last_t = 0;
-        }
-    }
+    pub const updatePacing = link_pace.updatePacing;
 
     pub const resizeStepping = link_pace.resizeStepping;
     pub const resizeSyncEnabled = link_pace.resizeSyncEnabled;
@@ -513,10 +501,14 @@ pub const Surface = struct {
             rec.interval_ms = if (fl.last_t > 0) @max(0, (now - fl.last_t) * 1000) else 0;
             rec.build_id = c.frame;
             rec.atlas_reset = atlas_reset;
+            rec.input = fl.pending_input;
             const idx = fl.appendPending(rec);
             const ds = self.renderer.drawLogged(self.instances.items, self.atlasTexture(), self.size, clear, fl, idx);
             presented = ds.presented;
-            if (presented) fl.setDraw(idx, ds.drawable_wait_ms, ds.encode_ms, ds.sync, ds.queued) else fl.dropLast();
+            if (presented) {
+                fl.pending_input = null;
+                fl.setDraw(idx, ds.drawable_wait_ms, ds.encode_ms, ds.sync, ds.queued);
+            } else fl.dropLast();
         } else {
             presented = self.renderer.drawLogged(self.instances.items, self.atlasTexture(), self.size, clear, null, 0).presented;
         }

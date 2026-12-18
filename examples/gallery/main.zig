@@ -151,16 +151,6 @@ pub const Gallery = struct {
             defer ui.end(c);
             sidebar.view(g, c);
             g.content(c);
-            // The window's own buttons, at its top right: the DWM draws no
-            // non-client area for this window, so the app draws them.
-            if (comptime !web and @import("builtin").os.tag == .windows) {
-                if (g.window) |win| {
-                    const buttons = 3 * kit.caption.width;
-                    const bar = ui.div(c).row().fixed().offset(c.size.w - buttons, 0).h(kit.caption.height).itemsStretch().layer(1);
-                    defer bar.end();
-                    kit.captionButtons(c, win, .{});
-                }
-            }
         }
         g.palette.overlay(g, c);
     }
@@ -193,7 +183,7 @@ pub const Gallery = struct {
         }
         if (g.page == catalog.colors) return g.foundations.colors(c);
         if (g.page == catalog.icons) return g.foundations.icons(c, if (phone.compact(c)) 0 else sidebar.width);
-        if (catalog.component(g.page)) |comp| return @import("components.zig").view(&g.components, c, comp);
+        if (catalog.component(g.page)) |comp| return @import("components.zig").view(&g.components, c, comp, g.window);
         ui.scroll(c, .{ .grow = 1, .width = .fill, .height = .fill, .padding = .all(if (phone.compact(c)) 24 else 28), .gap = 20 });
         defer ui.end(c);
         switch (g.page) {

@@ -11,6 +11,19 @@ control any handler installed before `main`.
 host. Use an app-owned `std.Options.logFn` or debug I/O if the app needs
 standard-library logging.
 
+## Find frame requests
+
+Set `NANOUI_DEBUG_WAKES=1` before creating a macOS window to trace
+`Context.frameIn` and `Context.animationFrame`. The trace prints a
+request kind, a return address, and the requested delay to stderr.
+It prints each distinct return address at most once per UI context and
+stops at 64 entries. In optimized builds, a tail call may attribute a
+request to an outer caller. Resolve an address in the running process with a debugger,
+for example `image lookup --address` in LLDB.
+
+This diagnostic samples calls made while a view is running. It never
+requests a frame of its own.
+
 ## Render scale
 
 A native UI window draws every pixel of its display by default. A window
@@ -25,6 +38,25 @@ between 0.25 and 1.
 The layer stays opaque, so a window that is full screen (`setFullScreen`)
 can still be shown direct to display, where the display does the scaling.
 Other systems ignore the option and draw every pixel.
+
+## Embedded AppKit controls
+
+NanoUI surfaces support native AppKit controls (`NSTextField`, `NSSecureTextField`,
+embedded subviews) in two supported arrangements:
+
+- **Nested subviews (`surface.nsview.addSubview(control)`):** The NanoUI
+  surface publishes its rendered `NanoUIA11yElement` children first, followed
+  by `NSAccessibilityUnignoredChildren` for native subviews. When focus moves
+  to a native descendant, `accessibilityFocusedUIElement` delegates to that
+  responder/field editor rather than a NanoUI box.
+- **Sibling views (`parent.addSubview(surface.nsview)` and `parent.addSubview(control)`):**
+  The shared AppKit container exposes both branches cleanly to Accessibility.
+
+In either layout, when `NanoUIView` yields `firstResponder` to an AppKit
+control, its prior focused NanoUI control is remembered (`prior_focus`) and
+restored automatically if `firstResponder` returns to `NanoUIView` without an
+explicit focus change. AppKit owns the native control's internal responder and
+editing behavior.
 
 ## Frame logs
 

@@ -22,7 +22,10 @@ pub const Result = struct {
     retained: bool = false,
 };
 
-pub fn run(c: *Context, view: View, ts: *text.TextSystem, instances: *std.ArrayList(gpu.Instance), size: types.Size, scale: f32, theme: Theme, dt: f32, time: f64) Result {
+pub fn run(c: *Context, view: View, ts: *text.TextSystem, instances: *std.ArrayList(gpu.Instance), size: types.Size, scale: f32, host_theme: Theme, dt: f32, time: f64) Result {
+    var theme = host_theme;
+    theme.font = theme.font orelse view.font_defaults.proportional;
+    theme.mono_font = theme.mono_font orelse view.font_defaults.monospace;
     defer if (view.after_frame) |after| after(view.ptr, c);
     if (retain.shift(c, instances, size, scale, theme)) {
         c.stats.retained = true;
@@ -78,6 +81,10 @@ pub fn run(c: *Context, view: View, ts: *text.TextSystem, instances: *std.ArrayL
             c.changed = true;
         }
         if ((!c.changed and !c.input.pendingKeys()) or passes >= 3) break;
+        // Each build starts from the window's theme, as the first did, not
+        // from the one the last build left: a view that makes its theme
+        // from `c.theme` would otherwise make it again on top of itself.
+        c.theme = theme;
         c.rebuild();
     }
     // Resolve the default after building so a view's final theme colors the

@@ -8,9 +8,11 @@ const cf = @import("cf.zig");
 const ctx_mod = @import("context.zig");
 const textfield = @import("textfield.zig");
 const textarea = @import("textarea.zig");
+const text_services = @import("text_services.zig");
+const services_mac = @import("text_services_mac.zig");
 const Surface = @import("surface.zig").Surface;
 
-const NSRange = extern struct { location: usize, length: usize };
+pub const NSRange = extern struct { location: usize, length: usize };
 const not_found: usize = @as(usize, std.math.maxInt(isize));
 
 extern "c" fn sel_getName(sel: objc.SEL) [*:0]const u8;
@@ -44,6 +46,8 @@ pub const Queue = struct {
     arena: std.heap.ArenaAllocator,
     /// Inside `keyDown:`: operations wait for the end of the event.
     collecting: bool = false,
+    /// True when AppKit actually handled the event (text/marked/known command).
+    handled: bool = false,
     /// The focused field as the operations waiting leave it. An input
     /// method sets its text and asks about it in the same event (where the
     /// composition is, what is selected): the answers are this, not the
@@ -90,7 +94,13 @@ pub const Queue = struct {
             .anchor = q.edit.anchor,
             .marked = q.edit.marked,
             .caret_rect = f.caret_rect,
+            .clause_rect = f.clause_rect,
+            .ends = f.ends,
+            .selection_viewport = f.selection_viewport,
+            .selection_hit = f.selection_hit,
+            .carry_selection = f.carry_selection,
             .area = f.area,
+            .services = f.services,
         };
     }
 
@@ -107,6 +117,22 @@ fn push(s: *Surface, op: ctx_mod.TextOp) void {
     s.text_queue.ops.append(s.gpa, op) catch return;
     if (!s.text_queue.collecting) return flush(s);
     s.text_queue.preview(&s.ctx, op);
+}
+
+pub fn pushReplacement(s: *Surface, rep: text_services.Replacement) void {
+    const exp: ?[]const u8 = if (rep.expected_text) |e| dupe(s, e) else null;
+    push(s, .{ .replace_range = .{
+        .start = rep.start,
+        .end = rep.end,
+        .text = dupe(s, rep.text),
+        .expected_revision = rep.expected_revision,
+        .expected_text = exp,
+        .source = rep.source,
+    } });
+}
+
+pub fn pushSelect(s: *Surface, anchor: usize, caret: usize) void {
+    push(s, .{ .select = .{ .anchor = anchor, .caret = caret } });
 }
 
 fn focusedOf(s: *Surface) ?ctx_mod.FocusedText {
@@ -142,12 +168,17 @@ pub fn flush(s: *Surface) void {
 /// had the focus to receive it.
 pub fn interpret(s: *Surface, event: objc.Object) bool {
     if (s.ctx.focused_text == null) return false;
+    const tok = s.token();
+    const was_composing = composing(s);
+    s.text_queue.handled = false;
     s.text_queue.collecting = true;
     const arr = objc.msg(objc.Object, objc.class("NSArray"), "arrayWithObject:", .{event});
     objc.msg(void, s.nsview, "interpretKeyEvents:", .{arr});
+    if (!Surface.alive(tok)) return true;
     s.text_queue.collecting = false;
+    const ok = s.text_queue.handled or was_composing or composing(s);
     flush(s);
-    return true;
+    return if (Surface.alive(tok)) ok else true;
 }
 
 fn stringOf(obj: objc.Object) []const u8 {
@@ -173,12 +204,14 @@ fn insertText(obj: objc.Object, _: objc.SEL, str: objc.Object, replacement: NSRa
     const t = stringOf(str);
     // Control characters arrive as commands, not text.
     if (t.len == 1 and (t[0] < 0x20 or t[0] == 0x7f)) return;
+    s.text_queue.handled = true;
     selectReplacement(s, replacement);
     push(s, .{ .insert = dupe(s, t) });
 }
 
 fn setMarkedText(obj: objc.Object, _: objc.SEL, str: objc.Object, sel: NSRange, replacement: NSRange) callconv(.c) void {
     const s = objc.getZig(Surface, obj) orelse return;
+    s.text_queue.handled = true;
     selectReplacement(s, replacement);
     const t = dupe(s, stringOf(str));
     const loc: cf.CFIndex = if (sel.location == not_found) 0 else @intCast(@min(sel.location, t.len * 2));
@@ -190,6 +223,7 @@ fn setMarkedText(obj: objc.Object, _: objc.SEL, str: objc.Object, sel: NSRange, 
 
 fn unmarkText(obj: objc.Object, _: objc.SEL) callconv(.c) void {
     const s = objc.getZig(Surface, obj) orelse return;
+    s.text_queue.handled = true;
     push(s, .unmark);
 }
 
@@ -250,6 +284,7 @@ fn validAttributes(_: objc.Object, _: objc.SEL) callconv(.c) objc.Object {
 fn attributedSubstring(obj: objc.Object, _: objc.SEL, r: NSRange, actual: ?*NSRange) callconv(.c) ?objc.Object {
     const s = objc.getZig(Surface, obj) orelse return null;
     const f = focusedOf(s) orelse return null;
+    if (text_services.isPassword(f, s.ctx.focused_password)) return null;
     const b = clampRange(f.text, r) orelse return null;
     if (actual) |a| a.* = range16(f.text, b[0], b[1]);
     const str = objc.nsString(f.text[b[0]..b[1]]);
@@ -267,21 +302,33 @@ pub fn clampRange(text: []const u8, r: NSRange) ?[2]usize {
     return .{ cf.byteOffset(text, @intCast(r.location)), cf.byteOffset(text, @intCast(end)) };
 }
 
-/// Where the input method's candidate window goes: under the clause it
-/// converts while composing (Kotoeri, Pinyin), else under the caret, in
-/// screen coordinates; `actual` gets the range the rect is for.
+/// Where the input method or native text service asks for a character range
+/// rectangle: queries `FocusedText.services.rect_for_range` first, then falls back
+/// to clause, selection, or caret geometry in screen coordinates.
 fn firstRect(obj: objc.Object, _: objc.SEL, range: NSRange, actual: ?*NSRange) callconv(.c) objc.CGRect {
     const s = objc.getZig(Surface, obj) orelse return .{};
-    const f = s.ctx.focused_text orelse return .{};
-    const at = if (f.marked != null) f.clause_rect orelse f.caret_rect else f.caret_rect;
-    if (actual) |a| a.* = if (range.location == not_found) range else .{ .location = range.location, .length = 0 };
-    const r: objc.CGRect = .{ .origin = .{ .x = at.x, .y = at.y }, .size = .{ .width = at.w, .height = at.h } };
+    const f = focusedOf(s) orelse return .{};
+    const byte_range: text_services.ByteRange = if (clampRange(f.text, range)) |b|
+        .{ .start = b[0], .end = b[1] }
+    else
+        text_services.selectedRange(f);
+    const rr = text_services.rectForRange(f, byte_range);
+    if (actual) |a| a.* = if (range.location == not_found and rr.actual.start == 0 and rr.actual.end == 0)
+        range
+    else
+        range16(f.text, rr.actual.start, rr.actual.end);
+    const r: objc.CGRect = .{ .origin = .{ .x = rr.rect.x, .y = rr.rect.y }, .size = .{ .width = rr.rect.w, .height = rr.rect.h } };
     const in_window = objc.msg(objc.CGRect, obj, "convertRect:toView:", .{ r, @as(?objc.Object, null) });
     return objc.msg(objc.CGRect, s.window.nswindow, "convertRectToScreen:", .{in_window});
 }
 
-fn characterIndex(_: objc.Object, _: objc.SEL, _: objc.CGPoint) callconv(.c) usize {
-    return not_found;
+fn characterIndex(obj: objc.Object, _: objc.SEL, point: objc.CGPoint) callconv(.c) usize {
+    const s = objc.getZig(Surface, obj) orelse return not_found;
+    const f = focusedOf(s) orelse return not_found;
+    const win_pt = objc.msg(objc.CGPoint, s.window.nswindow, "convertPointFromScreen:", .{point});
+    const local = s.toView(win_pt);
+    const idx = text_services.indexForPoint(f, .{ .x = local.x, .y = local.y }, s.ctx.focused_password) orelse return not_found;
+    return @intCast(cf.utf16Offset(f.text, idx));
 }
 
 const commands = .{
@@ -290,6 +337,7 @@ const commands = .{
     .{ "deleteForward:", .delete_forward },
     .{ "deleteWordBackward:", .delete_word_backward },
     .{ "deleteToBeginningOfLine:", .delete_to_line_start },
+    .{ "deleteToBeginningOfParagraph:", .delete_to_paragraph_start },
     .{ "deleteToEndOfLine:", .delete_to_line_end },
     .{ "deleteToEndOfParagraph:", .delete_to_paragraph_end },
     .{ "deleteWordForward:", .delete_word_forward },
@@ -311,10 +359,14 @@ const commands = .{
     .{ "moveDown:", .move_down },
     .{ "moveToBeginningOfParagraphAndModifySelection:", .select_paragraph_start },
     .{ "moveToEndOfParagraphAndModifySelection:", .select_paragraph_end },
+    .{ "moveParagraphBackwardAndModifySelection:", .select_paragraph_backward },
+    .{ "moveParagraphForwardAndModifySelection:", .select_paragraph_forward },
     .{ "moveToBeginningOfDocumentAndModifySelection:", .select_doc_start },
     .{ "moveToEndOfDocumentAndModifySelection:", .select_doc_end },
     .{ "moveLeftAndModifySelection:", .select_left },
     .{ "moveRightAndModifySelection:", .select_right },
+    .{ "moveBackwardAndModifySelection:", .select_left },
+    .{ "moveForwardAndModifySelection:", .select_right },
     .{ "moveWordLeftAndModifySelection:", .select_word_left },
     .{ "moveWordRightAndModifySelection:", .select_word_right },
     .{ "moveToBeginningOfLineAndModifySelection:", .select_line_start },
@@ -328,18 +380,25 @@ const commands = .{
     .{ "insertLineBreak:", .insert_line_break },
     .{ "insertNewlineIgnoringFieldEditor:", .insert_line_break },
     .{ "insertTab:", .insert_tab },
-    .{ "insertBacktab:", .insert_tab },
+    .{ "insertBacktab:", .insert_backtab },
     .{ "cancelOperation:", .cancel },
 };
+
+pub fn commandFor(name: []const u8) ?ctx_mod.Command {
+    inline for (commands) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    }
+    return null;
+}
 
 fn doCommand(obj: objc.Object, _: objc.SEL, sel: objc.SEL) callconv(.c) void {
     const s = objc.getZig(Surface, obj) orelse return;
     const name = std.mem.span(sel_getName(sel));
+    s.text_queue.handled = true;
     if (std.mem.eql(u8, name, "undo:")) return undoAction(obj, sel, null);
     if (std.mem.eql(u8, name, "redo:")) return redoAction(obj, sel, null);
-    inline for (commands) |entry| {
-        if (std.mem.eql(u8, name, entry[0])) return push(s, .{ .command = entry[1] });
-    }
+    if (commandFor(name)) |cmd| return push(s, .{ .command = cmd });
+    s.text_queue.handled = false;
 }
 
 /// An Edit-menu action with no field focused is offered to the view as its
@@ -390,19 +449,26 @@ pub fn selectAll(s: *Surface) void {
 
 fn copyAction(obj: objc.Object, _: objc.SEL, _: ?objc.Object) callconv(.c) void {
     const s = objc.getZig(Surface, obj) orelse return;
-    if (s.ctx.focused_text == null and offerShortcut(s, 'c', false)) return;
+    const f = s.ctx.focused_text;
+    const pw = if (f) |ft| text_services.isPassword(ft, s.ctx.focused_password) else s.ctx.focused_password;
+    if (pw) return;
+    if (f == null and offerShortcut(s, 'c', false)) return;
     copy(s);
 }
 
 fn cutAction(obj: objc.Object, _: objc.SEL, _: ?objc.Object) callconv(.c) void {
     const s = objc.getZig(Surface, obj) orelse return;
-    if (s.ctx.focused_text == null and offerShortcut(s, 'x', false)) return;
+    const f = s.ctx.focused_text;
+    const pw = if (f) |ft| text_services.isPassword(ft, s.ctx.focused_password) else s.ctx.focused_password;
+    if (pw) return;
+    if (f) |ft| if (!ft.services.capabilities.editable) return;
+    if (f == null and offerShortcut(s, 'x', false)) return;
     cut(s);
 }
 
 fn deleteAction(obj: objc.Object, _: objc.SEL, _: ?objc.Object) callconv(.c) void {
     const s = objc.getZig(Surface, obj) orelse return;
-    if (s.ctx.focused_text != null) push(s, .{ .command = .delete_backward });
+    if (s.ctx.focused_text) |ft| if (ft.services.capabilities.editable) push(s, .{ .command = .delete_backward });
 }
 
 fn selectAllAction(obj: objc.Object, _: objc.SEL, _: ?objc.Object) callconv(.c) void {
@@ -415,17 +481,35 @@ pub fn validateMenuItem(obj: objc.Object, _: objc.SEL, item: objc.Object) callco
     const s = objc.getZig(Surface, obj) orelse return objc.NO;
     const action = objc.msg(?objc.SEL, item, "action", .{}) orelse return objc.YES;
     const name = std.mem.span(sel_getName(action));
-    const f = s.ctx.focused_text;
+    const f = focusedOf(s);
+    const pw = if (f) |ft| text_services.isPassword(ft, s.ctx.focused_password) else s.ctx.focused_password;
     if (std.mem.eql(u8, name, "cut:") or std.mem.eql(u8, name, "copy:")) {
-        if (f) |ft| if (ft.caret != ft.anchor and !s.ctx.focused_password) return objc.YES;
-        if (std.mem.eql(u8, name, "copy:")) return if (s.ctx.selection.text.items.len > 0) objc.YES else objc.NO;
-        return objc.NO;
+        if (pw) return objc.NO;
+        if (std.mem.eql(u8, name, "cut:")) {
+            const ft = f orelse return objc.NO;
+            return if (ft.services.capabilities.editable and ft.caret != ft.anchor) objc.YES else objc.NO;
+        }
+        if (f) |ft| if (ft.caret != ft.anchor) return objc.YES;
+        return if (s.ctx.selection.text.items.len > 0) objc.YES else objc.NO;
     }
     if (std.mem.eql(u8, name, "paste:")) {
+        if (f) |ft| return if (ft.services.capabilities.editable) objc.YES else objc.NO;
         return objc.YES;
     }
-    if (std.mem.eql(u8, name, "selectAll:") or std.mem.eql(u8, name, "delete:")) {
+    if (std.mem.eql(u8, name, "selectAll:")) {
         return if (f != null) objc.YES else objc.NO;
+    }
+    if (std.mem.eql(u8, name, "delete:")) {
+        const ft = f orelse return objc.NO;
+        return if (ft.services.capabilities.editable) objc.YES else objc.NO;
+    }
+    if (std.mem.eql(u8, name, "lookUpSelection:")) {
+        const spec = text_services.contextMenuSpec(f, s.ctx.focused_password, s.ctx.selection.text.items.len, null);
+        return if (spec.can_lookup) objc.YES else objc.NO;
+    }
+    if (std.mem.eql(u8, name, "applySpellingSuggestion:")) {
+        const ft = f orelse return objc.NO;
+        return if (!pw and ft.services.capabilities.allowsSpelling()) objc.YES else objc.NO;
     }
     if (std.mem.eql(u8, name, "undo:")) {
         if (f) |ft| if (s.ctx.edits.get(ft.id)) |e| return if (e.undo.count > 0 and e.undo.at > 0) objc.YES else objc.NO;
@@ -444,142 +528,12 @@ pub fn paste(s: *Surface, text: []const u8) void {
     push(s, .{ .insert = dupe(s, text) });
 }
 
-/// Pops up the standard Cut / Copy / Paste / Select All context menu for the focused text field.
+/// Pops up the text context menu (suggestions, Look Up, Cut/Copy/Paste/Select All).
 pub fn popMenu(s: *Surface) void {
-    if (!s.visible()) return;
-    const pool = objc.Pool.push();
-    defer pool.pop();
-    const m = objc.new("NSMenu");
-    defer objc.release(m);
-    const entries = .{
-        .{ "Cut", "cut:" },
-        .{ "Copy", "copy:" },
-        .{ "Paste", "paste:" },
-    };
-    inline for (entries) |e| {
-        const it = objc.msg(objc.Object, objc.alloc("NSMenuItem"), "initWithTitle:action:keyEquivalent:", .{
-            objc.nsString(e[0]), objc.sel(e[1]), objc.nsString(""),
-        });
-        defer objc.release(it);
-        objc.msg(void, m, "addItem:", .{it});
-    }
-    objc.msg(void, m, "addItem:", .{objc.msg(objc.Object, objc.class("NSMenuItem"), "separatorItem", .{})});
-    const all = objc.msg(objc.Object, objc.alloc("NSMenuItem"), "initWithTitle:action:keyEquivalent:", .{
-        objc.nsString("Select All"), objc.sel("selectAll:"), objc.nsString(""),
-    });
-    defer objc.release(all);
-    objc.msg(void, m, "addItem:", .{all});
-    const at: objc.CGPoint = .{ .x = s.ctx.input.mouse.x, .y = s.ctx.input.mouse.y };
-    _ = objc.msg(objc.BOOL, m, "popUpMenuPositioningItem:atLocation:inView:", .{ @as(?objc.Object, null), at, s.nsview });
+    services_mac.popMenu(s);
 }
 
-test "the input method's questions see what it set in the same event" {
-    const t = std.testing;
-    var q: Queue = .init(t.allocator);
-    defer q.deinit(t.allocator);
-    const base: ctx_mod.FocusedText = .{ .id = 1, .text = "emacs ", .caret = 6, .anchor = 6, .marked = null, .caret_rect = .{} };
-    var ts: @import("text.zig").TextSystem = undefined;
-    var c: ctx_mod.Context = .init(t.allocator, &ts);
-    defer c.deinit();
-    c.focused_text = base;
-    // ふくすう becomes 複数, committed; ぎょう is composed, all selected.
-    q.preview(&c, .{ .set_marked = .{ .text = "ふくすう", .sel_start = 12, .sel_len = 0 } });
-    q.preview(&c, .{ .insert = "複数" });
-    q.preview(&c, .{ .set_marked = .{ .text = "ぎょう", .sel_start = 0, .sel_len = 9 } });
-    const f = q.focused(base).?;
-    try t.expectEqualStrings("emacs 複数ぎょう", f.text);
-    try t.expectEqual(@as(?[2]usize, .{ 12, 21 }), f.marked);
-    try t.expectEqual(@as(usize, 12), f.anchor);
-    try t.expectEqual(@as(usize, 21), f.caret);
-    // The frame ran them: the field's own state answers again.
-    q.pending = null;
-    try t.expectEqualStrings("emacs ", q.focused(base).?.text);
-}
-
-test "AppKit input preview uses the same visual line as the text area" {
-    const t = std.testing;
-    const ui = @import("ui.zig");
-    const Field = struct {
-        buf: ui.TextBuffer = .{},
-        fn view(s: *@This(), c: *ui.Context) void {
-            _ = ui.textArea(c, &s.buf, .{ .width = .{ .px = 28 } });
-        }
-    };
-    var s: Field = .{};
-    defer s.buf.deinit();
-    s.buf.set("0123456789");
-    s.buf.focus();
-    s.buf.want_caret = 0;
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&s, Field.view), .{});
-    defer tester.deinit();
-    tester.settle(0.1);
-
-    var q: Queue = .init(t.allocator);
-    defer q.deinit(t.allocator);
-    const ops: []const ctx_mod.TextOp = &.{
-        .{ .command = .move_line_end },
-        .{ .command = .delete_to_line_end },
-    };
-    for (ops) |op| q.preview(&tester.ctx, op);
-    tester.textOps(ops);
-    const rendered = tester.ctx.focused_text.?;
-    const pending = q.pending.?;
-    try t.expectEqualStrings("0123456789", pending.text);
-    try t.expect(pending.caret > 0 and pending.caret < pending.text.len);
-    try t.expectEqualStrings(rendered.text, pending.text);
-    try t.expectEqual(rendered.caret, pending.caret);
-    try t.expectEqual(rendered.anchor, pending.anchor);
-}
-
-test "wrapped text area paragraph commands agree with an offscreen NSTextView" {
-    const t = std.testing;
-    const ui = @import("ui.zig");
-    const Area = struct {
-        buf: ui.TextBuffer = .{},
-        fn view(s: *@This(), c: *ui.Context) void {
-            _ = ui.textArea(c, &s.buf, .{ .width = .{ .px = 90 } });
-        }
-    };
-    const pool = objc.Pool.push();
-    defer pool.pop();
-    _ = objc.msg(objc.Object, objc.class("NSApplication"), "sharedApplication", .{});
-    const native = objc.msg(objc.Object, objc.alloc("NSTextView"), "initWithFrame:", .{
-        objc.CGRect{ .size = .{ .width = 90, .height = 200 } },
-    });
-    defer objc.release(native);
-    const paragraph = "https://example.test/one/two/three";
-    const document = paragraph ++ "\n\nLast";
-    var s: Area = .{};
-    defer s.buf.deinit();
-    s.buf.set(document);
-    s.buf.focus();
-    var tester: ui.Tester = undefined;
-    try tester.init(t.allocator, .init(&s, Area.view), .{});
-    defer tester.deinit();
-
-    const cases = .{
-        .{ "moveToBeginningOfParagraph:", ui.Command.move_paragraph_start, 20 },
-        .{ "moveToEndOfParagraph:", ui.Command.move_paragraph_end, 4 },
-        .{ "moveToBeginningOfParagraphAndModifySelection:", ui.Command.select_paragraph_start, 20 },
-        .{ "moveToEndOfParagraphAndModifySelection:", ui.Command.select_paragraph_end, 4 },
-        .{ "deleteToEndOfParagraph:", ui.Command.delete_to_paragraph_end, 4 },
-        .{ "deleteToEndOfParagraph:", ui.Command.delete_to_paragraph_end, paragraph.len + 1 },
-    };
-    inline for (cases) |case| {
-        const caret: usize = case[2];
-        objc.msg(void, native, "setString:", .{objc.nsString(document)});
-        objc.msg(void, native, "setSelectedRange:", .{NSRange{ .location = caret, .length = 0 }});
-        objc.msg(void, native, case[0], .{});
-        const expected = objc.msg(NSRange, native, "selectedRange", .{});
-        s.buf.set(document);
-        s.buf.want_caret = caret;
-        tester.frame();
-        tester.textOps(&.{.{ .command = case[1] }});
-        const field = tester.ctx.focused_text.?;
-        errdefer std.debug.print("selector: {s} at byte {d}\n", .{ case[0], caret });
-        try t.expectEqual(expected.location, @min(field.anchor, field.caret));
-        try t.expectEqual(expected.length, @max(field.anchor, field.caret) - @min(field.anchor, field.caret));
-        try t.expectEqualStrings(objc.fromNSString(objc.msg(objc.Object, native, "string", .{})), s.buf.text());
-    }
+test {
+    _ = @import("tests_textinput.zig");
+    _ = @import("tests_text_services_mac.zig");
 }

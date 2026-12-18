@@ -2,6 +2,8 @@
 //! a page's or a native view's content, and the files pages are served.
 const ui = @import("ui/ui.zig");
 
+pub const PageIpcPolicy = @import("page_ipc.zig").PageIpcPolicy;
+
 /// A file served to pages at `nanoui://localhost<path>`.
 pub const Asset = struct {
     path: []const u8,
@@ -86,15 +88,42 @@ pub const PageOptions = struct {
     /// Opt-in host file-drop callbacks over webview content (`null` preserves
     /// default browser drag/drop behavior).
     file_drop: ?PageFileDrop = null,
-    /// Track native gestures for app-initiated outbound file drags (macOS).
+    /// Track native gestures for app-initiated outbound file drags (macOS,
+    /// Windows, Linux). iOS and Android have no prepared-file drag session.
     file_drag: bool = false,
     /// Opt-in download policy and destination callbacks for eligible page
-    /// downloads on WKWebView and WebKitGTK (`null` preserves the engine's
+    /// downloads on WKWebView, WebKitGTK, and WebView2 (`null` preserves the engine's
     /// default behavior). On WebKitGTK `should_download` is asked once the
     /// response is in (`is_main_frame` is false only for a subframe's
     /// attachment there: see docs/linux-pages.md), and a runtime
     /// without the download APIs does not load the page.
     download: ?PageDownload = null,
+    /// Opt-in composed navigation policy callback consulted on navigations,
+    /// redirects, subframes, and new-window actions across WKWebView, WebView2,
+    /// and WebKitGTK while keeping NanoUI's scoped headers and downloads intact.
+    navigation_policy: ?PageNavigationPolicy = null,
+    /// Opt-in policy on which documents may call bound services: listed
+    /// origins only, and the main frame only. Without one every call that
+    /// reaches the app is served; WebView2 passes on a subframe's only with
+    /// one. A refused subframe cannot act on the window either.
+    ipc_policy: ?PageIpcPolicy = null,
+};
+
+/// Host navigation decision returned from `PageNavigationPolicy.decide`.
+pub const PageNavigationDecision = enum { allow, cancel };
+
+/// Metadata describing a web page navigation or new-window request.
+pub const PageNavigationRequest = struct {
+    url: []const u8,
+    is_main_frame: bool = true,
+    is_redirect: bool = false,
+    is_new_window: bool = false,
+};
+
+/// Opt-in composed navigation policy callback for `PageOptions.navigation_policy`.
+pub const PageNavigationPolicy = struct {
+    ctx: ?*anyopaque = null,
+    decide: *const fn (ctx: ?*anyopaque, request: PageNavigationRequest) PageNavigationDecision,
 };
 
 /// Metadata describing an eligible download from a web page.
@@ -103,6 +132,7 @@ pub const PageDownloadRequest = struct {
     suggested_filename: []const u8 = "",
     mime_type: []const u8 = "",
     expected_bytes: i64 = -1,
+    /// True when the engine identifies a main-frame download.
     is_main_frame: bool = true,
 };
 
@@ -140,13 +170,14 @@ pub const PageDownloadDestination = struct {
 pub const PageDownload = struct {
     ctx: ?*anyopaque = null,
     /// Optional policy filter called when the webview detects an eligible
-    /// download. Returning `false` cancels it (`null` allows all eligible).
+    /// download. Returning `false` cancels it before `decide_destination` and
+    /// without calling `on_complete` (`null` allows all eligible).
     should_download: ?*const fn (ctx: ?*anyopaque, request: PageDownloadRequest) bool = null,
     /// Required destination chooser. Invoke `dest.choose(path)` or
     /// `dest.cancel()` synchronously or asynchronously on the main thread.
     decide_destination: *const fn (ctx: ?*anyopaque, request: PageDownloadRequest, dest: *PageDownloadDestination) void,
     /// Optional completion callback invoked once on the main thread for every
-    /// accepted or cancelled download, including cancellation when the window closes.
+    /// accepted download, including cancellation when the window closes.
     on_complete: ?*const fn (ctx: ?*anyopaque, result: PageDownloadResult) void = null,
 };
 
@@ -212,8 +243,11 @@ pub const Content = union(enum) {
 };
 
 pub const TitleBar = enum {
+    /// The system's title bar and window buttons.
     default,
-    /// Content under a transparent title bar; the traffic lights stay.
+    /// Content reaches the top of the window, under its buttons. macOS
+    /// keeps its traffic lights, GTK places its buttons where the desktop
+    /// wants them, and on Windows nanoui draws them. See `hide_caption_buttons`.
     hidden,
     /// No frame at all: a panel with rounded corners and a shadow, above
     /// other windows, that takes keys without bringing its app forward and
@@ -372,13 +406,19 @@ pub fn Options(comptime Window: type) type {
         min_height: f64 = 150,
         resizable: bool = true,
         title_bar: TitleBar = .default,
+        /// Whether to leave the buttons off a title bar the app draws
+        /// (`title_bar = .hidden`). The frame and resize edges stay. The app
+        /// can draw its own buttons with `kit.captionButtons` or have none.
+        /// An app that draws its own must set this, or it shows two sets;
+        /// one that doesn't keeps clear of `ui.Context.title_bar_insets`.
+        hide_caption_buttons: bool = false,
         /// With `title_bar = .hidden`, macOS: where the close button's center
         /// goes, from the window's top left, the title bar grown to twice
         /// `y` to hold it; the other two follow at AppKit's spacing. Native
         /// views also center the lights automatically in `ui.Context.title_bar_height`
         /// (or place them explicitly with `ui.Context.traffic_lights`). When
         /// both are left default, AppKit keeps its standard placement; other
-        /// systems have none to move.
+        /// systems have none to move. Ignored with `hide_caption_buttons`.
         traffic_lights: ?ui.Point = null,
         /// Whether the window has a title bar and a resizable frame at all.
         /// `false` is a borderless window: no title bar, no border and no
