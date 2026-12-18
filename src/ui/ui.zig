@@ -28,11 +28,17 @@ pub const tween = motion_legacy.tween;
 pub const jump = motion_legacy.jump;
 pub const Interaction = ctx_mod.Interaction;
 pub const FrameStats = ctx_mod.FrameStats;
+pub const WorkCounts = ctx_mod.WorkCounts;
 pub const frame_log = @import("frame_log.zig");
 pub const FrameLog = frame_log.FrameLog;
 pub const Surface = if (@import("builtin").os.tag == .macos) @import("surface.zig").Surface else void;
 pub const KeysReleased = if (@import("builtin").os.tag == .macos) @import("surface.zig").KeysReleased else void;
 pub const Shortcut = ctx_mod.Shortcut;
+/// The Edit menu's Undo and Redo for a view's own steps (`Context.offerUndo`).
+pub const UndoOffer = @import("undo_offer.zig").UndoOffer;
+pub const UndoStep = @import("undo_offer.zig").UndoStep;
+pub const UndoItem = @import("undo_offer.zig").UndoItem;
+pub const undoShortcut = @import("undo_offer.zig").undoShortcut;
 /// A text field's editing keys: the system's, Emacs's or Vim's.
 pub const Keymap = @import("keymap.zig").Keymap;
 /// The system's editing commands (Option-Delete, Command-Left…), as `TextOp`s.
@@ -390,6 +396,7 @@ test {
     _ = @import("tests_access_range.zig");
     _ = @import("tests_access_attrs.zig");
     _ = @import("tests_access_caret.zig");
+    _ = @import("tests_access_spelling.zig");
     _ = @import("access_document.zig");
     _ = @import("text_spell.zig");
     _ = @import("tests_text_select.zig");
@@ -457,7 +464,9 @@ test {
         _ = @import("tests_wrap.zig");
     }
     _ = @import("raster.zig");
+    _ = @import("spin_pulse.zig");
     _ = @import("tests_raster.zig");
+    _ = @import("tests_spin_pulse.zig");
     _ = @import("tests_raster_groups.zig");
     _ = @import("raster_group.zig");
     _ = @import("glass.zig");
@@ -489,6 +498,7 @@ test {
     _ = @import("tests_image_decode.zig");
     if (!@import("text.zig").portable) _ = @import("tests_image_orientation.zig");
     _ = @import("pacing.zig");
+    _ = @import("next_frame.zig");
     _ = @import("svg.zig");
     _ = @import("tests_svg.zig");
     _ = @import("tests_truncate.zig");
@@ -513,6 +523,8 @@ test {
     _ = keys;
     _ = @import("tests_textedit.zig");
     _ = @import("tests_textedit_history.zig");
+    _ = @import("undo_offer.zig");
+    _ = @import("tests_undo_offer.zig");
     _ = @import("tests_field.zig");
     _ = @import("text_selection.zig");
     _ = @import("tests_text_selection.zig");
@@ -524,6 +536,7 @@ test {
     _ = @import("layout_wrap.zig");
     _ = @import("tests_layout.zig");
     _ = @import("tests_after_frame.zig");
+    _ = @import("tests_retain_gates.zig");
     _ = @import("tests_theme_rebuild.zig");
     if (@import("builtin").os.tag == .macos) {
         _ = @import("tests_menu.zig");
